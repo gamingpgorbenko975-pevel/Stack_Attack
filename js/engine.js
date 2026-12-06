@@ -25,6 +25,7 @@
 
   const PLAYER_RADIUS = 7;
   const PLAYER_HEIGHT = 22;
+  const COLLISION_EPSILON = 0.08;
   const WALK_SPEED = 128;
   const TROLLEY_GAP = 54;
   const PARK_X = 70;
@@ -377,17 +378,62 @@
     finish(game, "hit", events);
   }
 
-  function landCrate(game, crate, col, events) {
+  function overlapsPlayerHorizontally(player, x) {
+    return x < player.x + PLAYER_RADIUS - COLLISION_EPSILON
+      && x + CELL > player.x - PLAYER_RADIUS + COLLISION_EPSILON;
+  }
+
+  function overlapsPlayer(player, x, y) {
+    return overlapsPlayerHorizontally(player, x)
+      && y < player.feet - COLLISION_EPSILON
+      && y + CELL > player.feet - PLAYER_HEIGHT + COLLISION_EPSILON;
+  }
+
+  // Sweep the crate against the worker's full movement hitbox to catch edge hits and fast falls.
+  function movingCrateHitsPlayer(fromCrate, crate, fromPlayer, player) {
+    let enter = 0;
+    let exit = 1;
+    const axes = [
+      [fromCrate.x - fromPlayer.x, crate.x - player.x, -CELL - PLAYER_RADIUS + COLLISION_EPSILON, PLAYER_RADIUS - COLLISION_EPSILON],
+      [fromCrate.y - fromPlayer.feet, crate.y - player.feet, -CELL - PLAYER_HEIGHT + COLLISION_EPSILON, -COLLISION_EPSILON],
+    ];
+    for (const [start, end, min, max] of axes) {
+      const delta = end - start;
+      if (Math.abs(delta) < 1e-9) {
+        if (start <= min || start >= max) return false;
+        continue;
+      }
+      const first = (min - start) / delta;
+      const last = (max - start) / delta;
+      enter = Math.max(enter, Math.min(first, last));
+      exit = Math.min(exit, Math.max(first, last));
+      if (enter >= exit) return false;
+    }
+    return enter < 1 && exit > 0;
+  }
+
+  function crushPlayer(game, crate, events) {
+    hurtPlayer(game, events);
+    game.stacks[columnAt(game.player.x)].push({ id: crate.id, kind: crate.kind });
+  }
+
+  function landCrate(game, crate, col, events, landedFromAbove) {
     const stack = game.stacks[col];
     const top = crateY(stack.length);
     const p = game.player;
+    const blocked = overlapsPlayer(p, colX(col), top);
+    if (blocked && p.invulnerable <= 0 && !landedFromAbove) {
+      crushPlayer(game, crate, events);
+      return;
+    }
     stack.push({ id: crate.id, kind: crate.kind, motion: { x: crate.x, y: Math.min(crate.y, top) - 4, left: 0.1, total: 0.1 } });
     game.score += 10;
     burst(game, colCenter(col), top + CELL - 2, crate.kind === "wood" ? "gold" : "mint", 6);
     events.push("land");
-    if (Math.abs(crate.x + CELL / 2 - p.x) < CELL / 2 + 4 && p.feet > top + 0.5) {
+    if (blocked || (landedFromAbove && overlapsPlayerHorizontally(p, colX(col)) && p.feet >= top - COLLISION_EPSILON)) {
       p.feet = top;
-      p.vy = Math.min(p.vy, 0);
+      p.vy = landedFromAbove ? 0 : Math.min(p.vy, 0);
+      p.grounded = p.vy === 0;
     }
     clearRows(game, events);
     if (stack.length >= MAX_STACK) finish(game, "overflow", events);
@@ -401,9 +447,10 @@
     crate.col = columnAt(crate.x0);
   }
 
-  function updateFalling(game, dt, events) {
+  function updateFalling(game, dt, events, playerBefore) {
     for (let i = game.falling.length - 1; i >= 0; i--) {
       const crate = game.falling[i];
+      const crateBefore = { x: crate.x, y: crate.y };
       crate.age += dt;
       crate.vy += AIR_GRAVITY * dt;
       const progress = Math.min(1, crate.age / crate.flight);
@@ -433,22 +480,28 @@
         }
       }
 
-      const bottom = crate.y + CELL;
       const lead = crate.vx > 0 ? columnAt(crate.x + CELL - 6) : crate.vx < 0 ? columnAt(crate.x + 6) : here;
       let landing = crateY(game.stacks[here].length) <= crate.y ? here : -1;
       if (landing < 0 && lead !== here && crateY(game.stacks[lead].length) <= crate.y) landing = lead;
 
       const p = game.player;
-      const grazed = bottom <= p.feet - PLAYER_HEIGHT + 4 || crate.y + 4 >= p.feet || Math.abs(crate.x + CELL / 2 - p.x) >= CELL / 2 + 3;
-      if (!grazed && p.invulnerable <= 0) {
-        hurtPlayer(game, events);
+      const crateTop = landing >= 0 ? Math.min(crate.y, crateY(game.stacks[landing].length)) : crate.y;
+      const landedFromAbove = crate.vy >= 0 && p.vy >= 0
+        && playerBefore.feet <= crateBefore.y + COLLISION_EPSILON
+        && p.feet > crateTop + COLLISION_EPSILON;
+      const collided = movingCrateHitsPlayer(crateBefore, crate, playerBefore, p);
+      if (collided && landedFromAbove) {
+        p.feet = crateTop;
+        p.vy = Math.min(p.vy, crate.vy);
+        p.grounded = false;
+      } else if (collided && p.invulnerable <= 0) {
+        crushPlayer(game, crate, events);
         game.falling.splice(i, 1);
-        game.stacks[columnAt(p.x)].push({ id: crate.id, kind: crate.kind });
         return;
       }
       if (landing >= 0) {
         game.falling.splice(i, 1);
-        landCrate(game, crate, landing, events);
+        landCrate(game, crate, landing, events, landedFromAbove);
         if (game.ended) return;
       }
     }
@@ -488,11 +541,12 @@
       events.push("crane");
     }
 
+    const playerBefore = { x: game.player.x, feet: game.player.feet };
     ageEffects(game, dt);
     movePlayer(game, dt, input, events);
     runSpawner(game, dt, random, clamp(paceOf(game.elapsed) + game.paceBoost, 0, 1), aim);
     updateCranes(game, dt, events);
-    updateFalling(game, dt, events);
+    updateFalling(game, dt, events, playerBefore);
     return events;
   }
 
